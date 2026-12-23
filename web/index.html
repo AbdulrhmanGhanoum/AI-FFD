@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI-FFD fire risk map</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>html,body,#map{height:100%;margin:0}.key{background:#fff;color:#222;padding:8px 10px;font:14px sans-serif}.key i{display:inline-block;width:12px;height:12px;margin-right:6px}</style>
+<div id="map"></div>
+<script>
+const map = L.map('map', {preferCanvas: true}).setView([40.75, 30.45], 10);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {attribution: '© OpenStreetMap'}).addTo(map);
+const levels = [[0.8,'#b2182b','Very high'],[0.6,'#ef6548','High'],[0.4,'#fdbb4b','Medium'],[0,'#4a9b5f','Low']];
+const color = p => levels.find(l => p >= l[0])[1];
+const key = L.control({position: 'bottomright'});
+key.onAdd = () => Object.assign(L.DomUtil.create('div', 'key'), {innerHTML:
+  'Fire risk (test data)<br>' + levels.map(l => `<i style="background:${l[1]}"></i>${l[2]}`).join('<br>')});
+key.addTo(map);
+fetch('/risk').then(r => r.json()).then(d => L.geoJSON(d, {
+  style: f => ({stroke: false, fillColor: color(f.properties.risk_prob), fillOpacity: 0.45}),
+  onEachFeature: (f, l) => l.bindPopup('Risk: ' + f.properties.risk_prob.toFixed(2))
+}).addTo(map));
+</script>

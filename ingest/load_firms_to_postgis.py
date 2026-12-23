@@ -1,0 +1,855 @@
+﻿from pathlib import Path
+from datetime import date
+import csv
+import hashlib
+import math
+import re
+
+import psycopg2
+from psycopg2.extras import execute_values
+
+
+# =====================================================
+# CONFIGURATION
+# =====================================================
+
+ROOT = Path(__file__).resolve().parents[1]
+
+INPUT_CSV = ROOT / "data" / "processed" / "fires_with_landcover.csv"
+
+DB = "host=localhost dbname=aiffd user=postgres password=aiffd"
+
+BATCH_SIZE = 5000
+
+
+# =====================================================
+# HELPER FUNCTIONS
+# =====================================================
+
+def get_value(row, columns, *names):
+    for name in names:
+        column = columns.get(name.lower())
+
+        if column is not None:
+            value = row.get(column)
+
+            if value is not None and str(value).strip() != "":
+                return str(value).strip()
+
+    return None
+
+
+def parse_float(value):
+    if value is None:
+        return None
+
+    try:
+        number = float(value)
+
+        if not math.isfinite(number):
+            return None
+
+        return number
+
+    except (ValueError, TypeError):
+        return None
+
+
+def parse_integer(value):
+    number = parse_float(value)
+
+    if number is None:
+        return None
+
+    result = int(number)
+
+    return result if result >= 0 else None
+
+
+def parse_date(value):
+    if not value:
+        return None
+
+    try:
+        return date.fromisoformat(value[:10])
+
+    except ValueError:
+        return None
+
+
+def normalize_time(value):
+    if not value:
+        return None
+
+    digits = re.sub(r"\D", "", value)
+
+    if not digits:
+        return None
+
+    return digits[-4:].zfill(4)
+
+
+def make_detection_key(
+    acq_date,
+    acq_time,
+    latitude,
+    longitude,
+    satellite,
+    instrument,
+    brightness,
+    scan,
+    track,
+    frp,
+    confidence
+):
+    parts = [
+        acq_date.isoformat(),
+        acq_time or "",
+        f"{latitude:.7f}",
+        f"{longitude:.7f}",
+        satellite or "",
+        instrument or "",
+        str(brightness),
+        str(scan),
+        str(track),
+        str(frp),
+        confidence or ""
+    ]
+
+    raw = "|".join(parts)
+
+    return hashlib.sha256(
+        raw.encode("utf-8")
+    ).hexdigest()
+
+
+def prepare_record(row, columns, source_name):
+
+    latitude = parse_float(
+        get_value(row, columns, "latitude", "lat")
+    )
+
+    longitude = parse_float(
+        get_value(row, columns, "longitude", "lon")
+    )
+
+    acq_date = parse_date(
+        get_value(row, columns, "acq_date", "date")
+    )
+
+    if latitude is None or longitude is None or acq_date is None:
+        return None
+
+    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+        return None
+
+    acq_time = normalize_time(
+        get_value(row, columns, "acq_time")
+    )
+
+    satellite = get_value(row, columns, "satellite")
+    instrument = get_value(row, columns, "instrument")
+    confidence = get_value(row, columns, "confidence")
+
+    brightness = parse_float(
+        get_value(
+            row, columns,
+            "brightness", "bright_ti4", "bright_ti5"
+        )
+    )
+
+    scan = parse_float(
+        get_value(row, columns, "scan")
+    )
+
+    track = parse_float(
+        get_value(row, columns, "track")
+    )
+
+    frp = parse_float(
+        get_value(row, columns, "frp")
+    )
+
+    worldcover_class = parse_integer(
+        get_value(row, columns, "worldcover_class")
+    )
+
+    worldcover_label = get_value(
+        row, columns, "worldcover_label"
+    )
+
+    forest_status = get_value(
+        row, columns, "forest_status"
+    )
+
+    if forest_status:
+        forest_status = forest_status.lower()
+
+    elif worldcover_class == 10:
+        forest_status = "forest"
+
+    elif worldcover_class is not None:
+        forest_status = "non_forest"
+
+    else:
+        forest_status = "unclassified"
+
+    source_file = get_value(
+        row, columns, "source_file"
+    ) or source_name
+
+    worldcover_tile = get_value(
+        row, columns, "worldcover_tile"
+    )
+
+    detection_key = make_detection_key(
+        acq_date,
+        acq_time,
+        latitude,
+        longitude,
+        satellite,
+        instrument,
+        brightness,
+        scan,
+        track,
+        frp,
+        confidence
+    )
+
+    return (
+        detection_key,
+        acq_date,
+        acq_time,
+        acq_date.year,
+        latitude,
+        longitude,
+        satellite,
+        instrument,
+        confidence,
+        brightness,
+        scan,
+        track,
+        frp,
+        worldcover_class,
+        worldcover_label,
+        forest_status,
+        worldcover_tile,
+        source_file
+    )
+
+
+# =====================================================
+# DATABASE FUNCTIONS
+# =====================================================
+
+def create_database_objects(cur):
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS public.fire_detection (
+            fire_id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+
+            detection_key TEXT NOT NULL UNIQUE,
+
+            cell_id INTEGER NOT NULL
+                REFERENCES public.grid_cell(cell_id),
+
+            acq_date DATE NOT NULL,
+            acq_time VARCHAR(4),
+            year SMALLINT NOT NULL,
+
+            latitude DOUBLE PRECISION NOT NULL,
+            longitude DOUBLE PRECISION NOT NULL,
+
+            satellite TEXT,
+            instrument TEXT,
+            confidence TEXT,
+
+            brightness DOUBLE PRECISION,
+            scan DOUBLE PRECISION,
+            track DOUBLE PRECISION,
+            frp DOUBLE PRECISION,
+
+            worldcover_class SMALLINT,
+            worldcover_label TEXT,
+            forest_status TEXT NOT NULL,
+            worldcover_tile TEXT,
+
+            source_file TEXT,
+
+            geom geometry(Point, 4326) NOT NULL
+        );
+    """)
+
+    cur.execute("""
+        CREATE INDEX IF NOT EXISTS fire_detection_geom_gix
+        ON public.fire_detection
+        USING GIST (geom);
+    """)
+
+    cur.execute("""
+        CREATE INDEX IF NOT EXISTS fire_detection_cell_year_idx
+        ON public.fire_detection (cell_id, year);
+    """)
+
+    cur.execute("""
+        CREATE INDEX IF NOT EXISTS fire_detection_date_idx
+        ON public.fire_detection (acq_date);
+    """)
+
+    cur.execute("""
+        CREATE TEMP TABLE firms_staging (
+            detection_key TEXT,
+            acq_date DATE,
+            acq_time VARCHAR(4),
+            year SMALLINT,
+            latitude DOUBLE PRECISION,
+            longitude DOUBLE PRECISION,
+            satellite TEXT,
+            instrument TEXT,
+            confidence TEXT,
+            brightness DOUBLE PRECISION,
+            scan DOUBLE PRECISION,
+            track DOUBLE PRECISION,
+            frp DOUBLE PRECISION,
+            worldcover_class SMALLINT,
+            worldcover_label TEXT,
+            forest_status TEXT,
+            worldcover_tile TEXT,
+            source_file TEXT
+        ) ON COMMIT DROP;
+    """)
+
+
+# =====================================================
+# LOAD CSV INTO TEMPORARY TABLE
+# =====================================================
+
+def load_csv(cur):
+
+    if not INPUT_CSV.exists():
+        raise FileNotFoundError(
+            f"Input CSV not found: {INPUT_CSV}"
+        )
+
+    print("\nReading:", INPUT_CSV)
+
+    total_rows = 0
+    valid_rows = 0
+    invalid_rows = 0
+
+    batch = []
+
+    with INPUT_CSV.open(
+        "r",
+        encoding="utf-8-sig",
+        newline=""
+    ) as file:
+
+        reader = csv.DictReader(file)
+
+        if not reader.fieldnames:
+            raise ValueError("CSV has no column headers.")
+
+        columns = {
+            column.strip().lower(): column
+            for column in reader.fieldnames
+        }
+
+        required = {"latitude", "longitude", "acq_date"}
+
+        missing = required - set(columns)
+
+        if missing:
+            raise ValueError(
+                f"Missing CSV columns: {sorted(missing)}"
+            )
+
+        print("CSV columns:", len(reader.fieldnames))
+
+        for row in reader:
+
+            total_rows += 1
+
+            record = prepare_record(
+                row,
+                columns,
+                INPUT_CSV.name
+            )
+
+            if record is None:
+                invalid_rows += 1
+                continue
+
+            valid_rows += 1
+            batch.append(record)
+
+            if len(batch) >= BATCH_SIZE:
+                execute_values(
+                    cur,
+                    """
+                    INSERT INTO firms_staging (
+                        detection_key,
+                        acq_date,
+                        acq_time,
+                        year,
+                        latitude,
+                        longitude,
+                        satellite,
+                        instrument,
+                        confidence,
+                        brightness,
+                        scan,
+                        track,
+                        frp,
+                        worldcover_class,
+                        worldcover_label,
+                        forest_status,
+                        worldcover_tile,
+                        source_file
+                    )
+                    VALUES %s
+                    """,
+                    batch,
+                    page_size=BATCH_SIZE
+                )
+
+                batch.clear()
+
+                print(
+                    f"Processed {total_rows:,} input rows..."
+                )
+
+        if batch:
+            execute_values(
+                cur,
+                """
+                INSERT INTO firms_staging (
+                    detection_key,
+                    acq_date,
+                    acq_time,
+                    year,
+                    latitude,
+                    longitude,
+                    satellite,
+                    instrument,
+                    confidence,
+                    brightness,
+                    scan,
+                    track,
+                    frp,
+                    worldcover_class,
+                    worldcover_label,
+                    forest_status,
+                    worldcover_tile,
+                    source_file
+                )
+                VALUES %s
+                """,
+                batch,
+                page_size=BATCH_SIZE
+            )
+
+    print("\nCSV loading results:")
+    print("Total CSV rows:", f"{total_rows:,}")
+    print("Valid rows:", f"{valid_rows:,}")
+    print("Invalid rows skipped:", f"{invalid_rows:,}")
+
+    return total_rows, valid_rows, invalid_rows
+
+
+# =====================================================
+# MATCH DETECTIONS TO SAKARYA GRID
+# =====================================================
+
+MATCHED_CTE = """
+    WITH points AS (
+        SELECT
+            s.*,
+            ST_SetSRID(
+                ST_MakePoint(s.longitude, s.latitude),
+                4326
+            ) AS point_geom
+        FROM firms_staging s
+    ),
+
+    inside_sakarya AS (
+        SELECT p.*
+        FROM points p
+        JOIN public.sakarya_boundary b
+          ON b.boundary_id = 1
+         AND ST_Covers(b.geom, p.point_geom)
+    ),
+
+    matched AS (
+        SELECT
+            p.*,
+            g.cell_id
+        FROM inside_sakarya p
+
+        JOIN LATERAL (
+            SELECT gc.cell_id
+            FROM public.grid_cell gc
+            WHERE ST_Covers(gc.geom, p.point_geom)
+            ORDER BY gc.cell_id
+            LIMIT 1
+        ) g ON TRUE
+    ),
+
+    deduplicated AS (
+        SELECT
+            *,
+            ROW_NUMBER() OVER (
+                PARTITION BY detection_key
+                ORDER BY cell_id
+            ) AS duplicate_rank
+        FROM matched
+    )
+"""
+
+
+def count_matches(cur):
+
+    cur.execute("""
+        WITH points AS (
+            SELECT
+                s.*,
+                ST_SetSRID(
+                    ST_MakePoint(s.longitude, s.latitude),
+                    4326
+                ) AS point_geom
+            FROM firms_staging s
+        ),
+
+        inside_sakarya AS (
+            SELECT p.*
+            FROM points p
+            JOIN public.sakarya_boundary b
+              ON b.boundary_id = 1
+             AND ST_Covers(b.geom, p.point_geom)
+        )
+
+        SELECT
+            (SELECT COUNT(*) FROM firms_staging),
+            (SELECT COUNT(*) FROM inside_sakarya),
+            (
+                SELECT COUNT(DISTINCT detection_key)
+                FROM inside_sakarya
+            );
+    """)
+
+    staging_count, inside_count, unique_inside = cur.fetchone()
+
+    cur.execute(MATCHED_CTE + """
+        SELECT COUNT(*)
+        FROM deduplicated
+        WHERE duplicate_rank = 1;
+    """)
+
+    matched_count = cur.fetchone()[0]
+
+    return (
+        staging_count,
+        inside_count,
+        unique_inside,
+        matched_count
+    )
+
+
+def insert_fire_detections(cur):
+
+    sql = MATCHED_CTE + """
+        INSERT INTO public.fire_detection (
+            detection_key,
+            cell_id,
+            acq_date,
+            acq_time,
+            year,
+            latitude,
+            longitude,
+            satellite,
+            instrument,
+            confidence,
+            brightness,
+            scan,
+            track,
+            frp,
+            worldcover_class,
+            worldcover_label,
+            forest_status,
+            worldcover_tile,
+            source_file,
+            geom
+        )
+
+        SELECT
+            detection_key,
+            cell_id,
+            acq_date,
+            acq_time,
+            year,
+            latitude,
+            longitude,
+            satellite,
+            instrument,
+            confidence,
+            brightness,
+            scan,
+            track,
+            frp,
+            worldcover_class,
+            worldcover_label,
+            forest_status,
+            worldcover_tile,
+            source_file,
+            ST_SetSRID(
+                ST_MakePoint(longitude, latitude),
+                4326
+            )
+        FROM deduplicated
+        WHERE duplicate_rank = 1
+
+        ON CONFLICT (detection_key)
+        DO UPDATE SET
+            cell_id = EXCLUDED.cell_id,
+            acq_date = EXCLUDED.acq_date,
+            acq_time = EXCLUDED.acq_time,
+            year = EXCLUDED.year,
+            latitude = EXCLUDED.latitude,
+            longitude = EXCLUDED.longitude,
+            confidence = EXCLUDED.confidence,
+            brightness = EXCLUDED.brightness,
+            scan = EXCLUDED.scan,
+            track = EXCLUDED.track,
+            frp = EXCLUDED.frp,
+            worldcover_class = EXCLUDED.worldcover_class,
+            worldcover_label = EXCLUDED.worldcover_label,
+            forest_status = EXCLUDED.forest_status,
+            worldcover_tile = EXCLUDED.worldcover_tile,
+            geom = EXCLUDED.geom;
+    """
+
+    cur.execute(sql)
+
+    return cur.rowcount
+
+
+# =====================================================
+# CREATE FIRE STATISTICS VIEWS
+# =====================================================
+
+def create_statistics_views(cur):
+
+    cur.execute("""
+        CREATE OR REPLACE VIEW public.fire_grid_daily_summary AS
+        SELECT
+            cell_id,
+            acq_date,
+            EXTRACT(YEAR FROM acq_date)::INTEGER AS year,
+
+            COUNT(*) AS detection_count,
+
+            COUNT(*) FILTER (
+                WHERE forest_status = 'forest'
+            ) AS forest_detections,
+
+            COUNT(*) FILTER (
+                WHERE forest_status = 'non_forest'
+            ) AS nonforest_detections,
+
+            COUNT(*) FILTER (
+                WHERE forest_status NOT IN (
+                    'forest',
+                    'non_forest'
+                )
+            ) AS unclassified_detections,
+
+            COUNT(DISTINCT acq_time) AS distinct_detection_times,
+
+            MAX(frp) AS max_frp,
+            SUM(frp) AS total_frp
+
+        FROM public.fire_detection
+        GROUP BY cell_id, acq_date;
+    """)
+
+    cur.execute("""
+        CREATE OR REPLACE VIEW public.fire_grid_yearly_summary AS
+        SELECT
+            cell_id,
+            year,
+
+            COUNT(*) AS detection_count,
+
+            COUNT(DISTINCT acq_date) AS fire_detection_days,
+
+            COUNT(*) FILTER (
+                WHERE forest_status = 'forest'
+            ) AS forest_detections,
+
+            COUNT(*) FILTER (
+                WHERE forest_status = 'non_forest'
+            ) AS nonforest_detections,
+
+            COUNT(*) FILTER (
+                WHERE forest_status NOT IN (
+                    'forest',
+                    'non_forest'
+                )
+            ) AS unclassified_detections,
+
+            COUNT(DISTINCT acq_date) FILTER (
+                WHERE forest_status = 'forest'
+            ) AS forest_detection_days,
+
+            MAX(frp) AS max_frp,
+            SUM(frp) AS total_frp
+
+        FROM public.fire_detection
+        GROUP BY cell_id, year;
+    """)
+
+
+# =====================================================
+# REPORT
+# =====================================================
+
+def print_report(cur):
+
+    cur.execute("""
+        SELECT
+            COUNT(*),
+            COUNT(DISTINCT cell_id),
+            MIN(acq_date),
+            MAX(acq_date)
+        FROM public.fire_detection;
+    """)
+
+    total, cells, first_date, last_date = cur.fetchone()
+
+    print("\n========================================")
+    print("SAKARYA FIRMS IMPORT RESULTS")
+    print("========================================")
+
+    print("Detections in database:", f"{total:,}")
+    print("Grid cells with detections:", f"{cells:,}")
+    print("First detection:", first_date)
+    print("Last detection:", last_date)
+
+    print("\nForest classification:")
+
+    cur.execute("""
+        SELECT forest_status, COUNT(*)
+        FROM public.fire_detection
+        GROUP BY forest_status
+        ORDER BY forest_status;
+    """)
+
+    for status, count in cur.fetchall():
+        print(f"  {status}: {count:,}")
+
+    print("\nYearly statistics:")
+
+    cur.execute("""
+        SELECT
+            year,
+            SUM(detection_count),
+            SUM(forest_detections),
+            SUM(nonforest_detections),
+            SUM(unclassified_detections),
+            SUM(fire_detection_days)
+        FROM public.fire_grid_yearly_summary
+        GROUP BY year
+        ORDER BY year;
+    """)
+
+    for row in cur.fetchall():
+        year, total, forest, nonforest, unclassified, days = row
+
+        print(
+            f"  {year}: "
+            f"total={total:,}, "
+            f"forest={forest:,}, "
+            f"nonforest={nonforest:,}, "
+            f"unclassified={unclassified:,}, "
+            f"cell-days={days:,}"
+        )
+
+    print("\nCreated database objects:")
+    print("  public.fire_detection")
+    print("  public.fire_grid_daily_summary")
+    print("  public.fire_grid_yearly_summary")
+
+
+# =====================================================
+# MAIN
+# =====================================================
+
+def main():
+
+    print("AI-FFD: FIRMS to Sakarya grid")
+    print("--------------------------------")
+
+    with psycopg2.connect(DB) as connection:
+
+        with connection.cursor() as cur:
+
+            # Verify prerequisites
+            cur.execute("""
+                SELECT
+                    to_regclass('public.grid_cell'),
+                    to_regclass('public.sakarya_boundary'),
+                    to_regclass('public.sakarya_grid_cell');
+            """)
+
+            objects = cur.fetchone()
+
+            if any(value is None for value in objects):
+                raise RuntimeError(
+                    "Required grid or Sakarya boundary objects are missing."
+                )
+
+            # Create destination and temporary staging table
+            create_database_objects(cur)
+
+            # Load source data
+            load_csv(cur)
+
+            # Count matches before insertion
+            (
+                staged,
+                inside,
+                unique_inside,
+                matched
+            ) = count_matches(cur)
+
+            print("\nGeographic matching results:")
+            print("Staged detections:", f"{staged:,}")
+            print("Inside Sakarya:", f"{inside:,}")
+            print("Unique detections inside Sakarya:", f"{unique_inside:,}")
+            print("Assigned to a grid cell:", f"{matched:,}")
+            print("Inside but not assigned:", f"{inside - matched:,}")
+
+            if matched == 0:
+                raise RuntimeError(
+                    "No fire detections matched the Sakarya grid. "
+                    "No fire records were imported."
+                )
+
+            # Insert/upsert the matched data
+            affected = insert_fire_detections(cur)
+
+            # Create daily and yearly summary views
+            create_statistics_views(cur)
+
+            # Print final report
+            print("\nRows inserted or updated:", f"{affected:,}")
+
+            print_report(cur)
+
+    print("\n========================================")
+    print("PROCESS COMPLETED SUCCESSFULLY")
+    print("========================================")
+
+
+if __name__ == "__main__":
+    main()

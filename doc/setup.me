@@ -1,0 +1,32 @@
+# Setup
+
+## 1. Start PostgreSQL + PostGIS
+docker run -d --name aiffd-db -e POSTGRES_PASSWORD=aiffd -p 5432:5432 postgis/postgis:16-3.4
+docker exec -it aiffd-db psql -U postgres -c "CREATE DATABASE aiffd;"
+docker exec -it aiffd-db psql -U postgres -d aiffd -c "CREATE EXTENSION postgis;"
+Then load the schema: psql -U postgres -d aiffd -f db/schema.sql
+
+## 2. Pick a pilot region
+Start with one province or district (e.g. Sakarya). Generate its 1 km grid
+cells into `grid_cell` with `ingest/make_grid.py`.
+
+## 3. Data sources
+- Weather (live forecast): Open-Meteo API, no key needed.
+- Weather (history for training): Open-Meteo archive API (ERA5-based);
+  the Copernicus CDS API (`cdsapi`) is the official source and needs a free account.
+- Fire labels: NASA FIRMS, free MAP_KEY.
+  https://firms.modaps.eosdis.nasa.gov/api/area/csv/<MAP_KEY>/VIIRS_SNPP_NRT/<west,south,east,north>/1
+- DEM (SRTM): download once, derive slope and aspect, store as a static table.
+- Sentinel-2 (NDVI/NDMI): later; start with weather + DEM features.
+
+## 4. Run order
+1. Fetch one API with `requests` and load it into pandas.
+2. Write the result to the database (psycopg2 / SQLAlchemy).
+3. Join each observation to its grid cell (ST_Intersects / ST_DWithin).
+4. Schedule the daily run (cron or GitHub Actions).
+
+## Notes
+- Keep API keys in `.env`, never in code or git.
+- Open-Meteo's free tier has rate limits, so keep the region small at first.
+- If the prototype uses the Open-Meteo archive instead of ERA5-Land,
+  say so in the report as a prototype simplification.

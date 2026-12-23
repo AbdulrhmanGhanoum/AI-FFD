@@ -1,0 +1,10 @@
+services:
+  db:
+    image: postgis/postgis:16-3.4
+    container_name: aiffd-db
+    environment: {POSTGRES_PASSWORD: aiffd, POSTGRES_DB: aiffd}
+    ports: ["5432:5432"]
+    volumes:
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/20-schema.sql
+      - data:/var/lib/postgresql/data
+volumes: {data: {}}
