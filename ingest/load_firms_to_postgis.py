@@ -1,4 +1,4 @@
-﻿from pathlib import Path
+from pathlib import Path
 from datetime import date
 import csv
 import hashlib
@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 INPUT_CSV = ROOT / "data" / "processed" / "fires_with_landcover.csv"
 
-DB = "host=localhost dbname=aiffd user=postgres password=aiffd"
+DB = "host=localhost port=5433 dbname=aiffd_restore user=postgres password=aiffd"
 
 BATCH_SIZE = 5000
 

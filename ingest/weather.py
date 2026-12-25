@@ -5,7 +5,7 @@ from datetime import date, timedelta
 import psycopg2, requests
 from psycopg2.extras import execute_values
 
-DB = "host=localhost dbname=aiffd user=postgres password=aiffd"
+DB = "host=localhost port=5433 dbname=aiffd_restore user=postgres password=aiffd"
 VARS = ["temperature_2m", "relative_humidity_2m", "wind_speed_10m",
         "wind_direction_10m", "precipitation", "surface_pressure"]
 # about 10 km spacing over the Sakarya box

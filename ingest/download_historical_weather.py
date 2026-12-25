@@ -1,4 +1,4 @@
-﻿from pathlib import Path
+from pathlib import Path
 from datetime import date
 import sys
 import time
@@ -12,7 +12,7 @@ from psycopg2.extras import execute_values
 # CONFIGURATION
 # =====================================================
 
-DB = "host=localhost dbname=aiffd user=postgres password=aiffd"
+DB = "host=localhost port=5433 dbname=aiffd_restore user=postgres password=aiffd"
 
 API_URL = "https://archive-api.open-meteo.com/v1/archive"
 

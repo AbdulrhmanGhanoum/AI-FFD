@@ -8,5 +8,3 @@ CREATE TABLE weather_hourly (source text, lat real, lon real, time timestamp,
 -- 1 km cells around Sakarya
 INSERT INTO grid_cell (geom) SELECT ST_Transform(g.geom, 4326)
 FROM ST_SquareGrid(1000, ST_Transform(ST_MakeEnvelope(29.9,40.3,31.0,41.2,4326),32636)) g;
--- FAKE risk values so the map has something to show
-INSERT INTO risk_prediction SELECT cell_id, CURRENT_DATE, random() FROM grid_cell;

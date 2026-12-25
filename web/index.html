@@ -1,21 +1,167 @@
 <!doctype html>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AI-FFD fire risk map</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-<style>html,body,#map{height:100%;margin:0}.key{background:#fff;color:#222;padding:8px 10px;font:14px sans-serif}.key i{display:inline-block;width:12px;height:12px;margin-right:6px}</style>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI-FFD forest fire risk</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+  html, body { height: 100%; margin: 0; font: 14px system-ui, sans-serif; color: #222; }
+  body { display: flex; }
+  #map { flex: 1; min-height: 50vh; }
+  aside { width: 300px; overflow-y: auto; padding: 14px; box-sizing: border-box; background: #f6f6f4; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  h2 { font-size: 13px; text-transform: uppercase; color: #666; margin: 18px 0 6px; }
+  input[type=date] { flex: 1; min-width: 0; padding: 5px; }
+  button { padding: 5px 9px; cursor: pointer; }
+  .row { display: flex; gap: 6px; margin-bottom: 6px; }
+  .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .card { background: #fff; border-radius: 6px; padding: 8px; }
+  .card b { display: block; font-size: 18px; }
+  .card span, small { color: #666; font-size: 12px; }
+  label { display: block; line-height: 1.9; }
+  label i { display: inline-block; width: 12px; height: 12px; margin: 0 6px; }
+  #status { min-height: 1.4em; font-weight: 600; }
+  #cell { background: #fff; border-radius: 6px; padding: 8px; line-height: 1.6; }
+  @media (max-width: 700px) { body { flex-direction: column; } aside { width: 100%; height: 50vh; } }
+</style>
+</head>
+<body>
 <div id="map"></div>
+<aside>
+  <h1>Forest fire risk</h1>
+  <div class="row">
+    <button id="prev" aria-label="Previous day">&#9664;</button>
+    <input type="date" id="date">
+    <button id="next" aria-label="Next day">&#9654;</button>
+  </div>
+  <div class="row">
+    <button id="latest">Latest forecast</button>
+    <button id="summer">15 Jul 2025</button>
+  </div>
+  <div id="status"></div>
+  <small>Past dates: 2023 to 18 Dec 2026. Colours compare with past scores; they are not probabilities.</small>
+  <h2>Weather (Sakarya average)</h2>
+  <div class="cards" id="weather"></div>
+  <small id="weathernote"></small>
+  <h2>Risk levels (cells)</h2>
+  <div id="legend"></div>
+  <label><input type="checkbox" id="showfires" checked> Outline actual fires (black)</label>
+  Opacity <input type="range" id="opacity" min="0.1" max="0.9" step="0.05" value="0.55">
+  <h2>Selected cell</h2>
+  <div id="cell">Click a cell on the map.</div>
+</aside>
 <script>
-const map = L.map('map', {preferCanvas: true}).setView([40.75, 30.45], 10);
-L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {attribution: '© OpenStreetMap'}).addTo(map);
-const levels = [[0.8,'#b2182b','Very high'],[0.6,'#ef6548','High'],[0.4,'#fdbb4b','Medium'],[0,'#4a9b5f','Low']];
-const color = p => levels.find(l => p >= l[0])[1];
-const key = L.control({position: 'bottomright'});
-key.onAdd = () => Object.assign(L.DomUtil.create('div', 'key'), {innerHTML:
-  'Fire risk (test data)<br>' + levels.map(l => `<i style="background:${l[1]}"></i>${l[2]}`).join('<br>')});
-key.addTo(map);
-fetch('/risk').then(r => r.json()).then(d => L.geoJSON(d, {
-  style: f => ({stroke: false, fillColor: color(f.properties.risk_prob), fillOpacity: 0.45}),
-  onEachFeature: (f, l) => l.bindPopup('Risk: ' + f.properties.risk_prob.toFixed(2))
-}).addTo(map));
+const CLASSES = [
+  { name: "Very high", min: 0.99, color: "#b2182b" },
+  { name: "High", min: 0.95, color: "#ef6548" },
+  { name: "Medium", min: 0.80, color: "#fec44f" },
+  { name: "Low", min: 0, color: "#41ab5d" },
+  { name: "Not assessed", min: null, color: "#9e9e9e" }
+];
+const LABELS = { temp: ["Max temperature", "°C"], humidity: ["Humidity", "%"],
+  wind: ["Max wind", "m/s"], rain: ["Rain that day", "mm"],
+  rain_7d: ["Rain, 7 days", "mm"], rain_30d: ["Rain, 30 days", "mm"] };
+const $ = id => document.getElementById(id);
+const map = L.map("map", { preferCanvas: true }).setView([40.7, 30.5], 10);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+  { attribution: "&copy; OpenStreetMap contributors", maxZoom: 18 }).addTo(map);
+
+let grid, data = null, dates, selected = null, request = 0;
+const info = layer => {
+  const p = layer.feature.properties;
+  const row = p.eligible && data ? data.cells[p.cell_id] : null;
+  const value = row ? Object.fromEntries(data.columns.map((c, i) => [c, row[i]])) : null;
+  const level = value ? CLASSES.findIndex(c => value.rank >= c.min) : 4;
+  return { p, value, level, fire: !!(data && data.fires && data.fires.includes(p.cell_id)) };
+};
+
+function paint() {
+  const counts = [0, 0, 0, 0, 0], opacity = Number($("opacity").value);
+  grid.eachLayer(layer => {
+    const { level, fire } = info(layer);
+    counts[level]++;
+    const visible = $("c" + level).checked;
+    const outline = fire && $("showfires").checked;
+    layer.setStyle({ stroke: outline || layer === selected,
+      color: outline ? "#000" : "#1f4fd8", weight: 3, fillColor: CLASSES[level].color,
+      fillOpacity: visible ? (level === 4 ? opacity / 2 : opacity) : 0 });
+    if (outline) layer.bringToFront();
+  });
+  counts.forEach((n, i) => $("n" + i).textContent = n.toLocaleString());
+  showCell();
+}
+
+function showCell() {
+  if (!selected) return;
+  const { p, value, level, fire } = info(selected);
+  let html = "<b>" + CLASSES[level].name + "</b><br>Tree cover: " + (p.tree_pct ?? "?") +
+             "%<br>Built-up: " + (p.built_pct ?? "?") + "%";
+  if (value) {
+    html += "<br>Higher than " + Math.floor(value.rank * 100) + "% of past scores";
+    Object.keys(LABELS).forEach(k => html +=
+      "<br>" + LABELS[k][0] + ": " + value[k].toFixed(1) + " " + LABELS[k][1]);
+    html += "<br>" + (data.mode === "forecast" ? "Actual fire: not known yet"
+                      : "Fire detected: " + (fire ? "yes" : "no"));
+  }
+  $("cell").innerHTML = html;
+}
+
+async function load(day) {
+  if (!day) return;
+  const mine = ++request;
+  $("date").value = day;
+  $("status").textContent = "Loading… (the first date of a year takes longer)";
+  const response = await fetch("/risk?date_=" + day);
+  const body = await response.json();
+  if (mine !== request) return;   // a newer date was chosen meanwhile
+  data = response.ok ? body : null;
+  if (!data) {
+    $("status").textContent = body.detail || "Could not load that date.";
+    $("weather").innerHTML = $("weathernote").textContent = "";
+  } else {
+    $("status").textContent = data.mode === "forecast"
+      ? "Live forecast (experimental)"
+      : "Replay" + (data.fires.length ? ": " + data.fires.length + " cell(s) with a fire" : ": no fire detected");
+    $("weather").innerHTML = Object.keys(LABELS).map(k => '<div class="card"><span>' + LABELS[k][0] +
+      "</span><b>" + data.weather[k] + " " + LABELS[k][1] + "</b></div>").join("");
+    $("weathernote").textContent = data.mode === "forecast"
+      ? "ECMWF, adjusted towards ERA5. Weather of the day before the forecast date."
+      : "ERA5. Weather of the day before the chosen date.";
+  }
+  paint();
+}
+
+function shift(days) {
+  const d = new Date($("date").value + "T00:00:00Z");
+  d.setUTCDate(d.getUTCDate() + days);
+  load(d.toISOString().slice(0, 10));
+}
+
+async function start() {
+  $("legend").innerHTML = CLASSES.map((c, i) => '<label><input type="checkbox" id="c' + i +
+    '" checked><i style="background:' + c.color + '"></i>' + c.name +
+    ': <span id="n' + i + '">0</span></label>').join("");
+  grid = L.geoJSON(await (await fetch("/cells")).json(), {
+    onEachFeature: (f, layer) => layer.on("click", () => { selected = layer; paint(); })
+  }).addTo(map);
+  map.fitBounds(grid.getBounds());
+  dates = await (await fetch("/dates")).json();
+  CLASSES.forEach((c, i) => $("c" + i).onchange = paint);
+  $("showfires").onchange = $("opacity").oninput = paint;
+  $("date").onchange = e => load(e.target.value);
+  $("prev").onclick = () => shift(-1);
+  $("next").onclick = () => shift(1);
+  $("summer").onclick = () => load("2025-07-15");
+  $("latest").onclick = async () => {
+    dates = await (await fetch("/dates")).json();
+    if (dates.live.length) load(dates.live[dates.live.length - 1]);
+    else $("status").textContent = "No saved forecast. Run live_predict.py.";
+  };
+  load("2025-07-15");
+}
+start().catch(error => $("status").textContent = "Could not start: " + error);
 </script>
+</body>
+</html>

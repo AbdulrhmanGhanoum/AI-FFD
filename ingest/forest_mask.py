@@ -6,7 +6,7 @@ from psycopg2.extras import execute_batch
 from rasterio.merge import merge
 from rasterstats import zonal_stats
 
-DB = "host=localhost dbname=aiffd user=postgres password=aiffd"
+DB = "host=localhost port=5433 dbname=aiffd_restore user=postgres password=aiffd"
 TILES = [f"data/ESA_WorldCover_10m_2021_v200_{t}_Map.tif" for t in ("N39E027", "N39E030")]
 
 with psycopg2.connect(DB) as con, con.cursor() as cur:

@@ -1,4 +1,4 @@
-﻿from pathlib import Path
+from pathlib import Path
 import xml.etree.ElementTree as ET
 
 import psycopg2
@@ -7,7 +7,7 @@ import psycopg2
 ROOT = Path(__file__).resolve().parents[1]
 KML_FILE = ROOT / "data" / "boundaries" / "extracted" / "doc.kml"
 
-DB = "host=localhost dbname=aiffd user=postgres password=aiffd"
+DB = "host=localhost port=5433 dbname=aiffd_restore user=postgres password=aiffd"
 
 
 def local_name(tag):

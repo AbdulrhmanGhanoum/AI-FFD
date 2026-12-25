@@ -1,58 +1,100 @@
-# AI-FFD: AI-Based Forest Fire Risk Prediction and Early Warning System
+# AI-FFD: forest fire risk prototype for Sakarya
 
-**Yapay Zekâ Destekli Orman Yangını Tahmin ve Erken Uyarı Sistemi**  
-*BSM 401 – Computer Engineering Design Project | Sakarya University (2026–2027 Fall)*
+A university design project (BSM 401, Sakarya University). For each 1 km forest cell, an XGBoost model ranks the risk of a satellite fire detection on the **next day**.
 
----
+**This is a prototype, not an early-warning system.** The colours are relative ranks, not probabilities, and most highlighted cells will have no fire.
 
-## Overview
+## Data
 
-**AI-FFD** is a proactive, data-driven forest fire risk prediction and early warning system designed to estimate **next-day fire risk probability** on a standardized **1 km × 1 km** spatial grid. Rather than relying solely on reactive flame/smoke detection, AI-FFD fuses meteorological, multispectral satellite, topographic, and historical thermal anomaly data to support crew pre-positioning and patrol prioritization.
+| Source                                      | Use                                 |
+| ------------------------------------------- | ----------------------------------- |
+| NASA FIRMS VIIRS (Suomi-NPP, NOAA-20)       | fire labels and recent-fire feature |
+| ERA5 daily, through Open-Meteo (120 points) | training weather                    |
+| ECMWF IFS, through Open-Meteo               | experimental live forecast          |
+| ESA WorldCover 2021                         | forest and built-up shares          |
+| geoBoundaries                               | province borders                    |
 
-> **Note:** This repository contains the architectural documentation, UML/ER diagrams, and the initial **Google Colab prototype scripts** developed during the BSM 401 design phase.
+Data files are not part of the repository.
 
----
+A label is positive when a detection falls on tree cover, has nominal or high confidence and, where the file has a `type` column, is type 0.
 
-## System Architecture & Data Sources
+## Results
 
-AI-FFD follows a modular 4-layer architecture (**Data Ingestion → ETL & Spatiotemporal Alignment → AI Engine → Presentation & Alerting**) targeting an AWS cloud deployment (S3, RDS PostgreSQL/PostGIS, EC2, FastAPI).
+Each year is tested by a model trained only on earlier years. Numbers are fire cell-days caught among the highest-ranked 10% of cells each day.
 
-| Category | Source | Native Resolution | Role in System |
-| :--- | :--- | :--- | :--- |
-| **Historical Weather (Training)** | Copernicus ERA5-Land | ~11 km (0.1° × 0.1°) | Historical reanalysis meteorological features |
-| **Operational Weather (Inference)** | ECMWF IFS HRES (Open-Meteo API) | 9 km (6-hour updates) | Zero-latency forecast features for live risk scoring |
-| **Vegetation & Moisture** | ESA Sentinel-2 | 10 m (5-day cycle) | Cloud-masked NDVI and NDMI indices |
-| **Topography** | USGS SRTM DEM | 30 m (Static) | Elevation, Slope, and Aspect |
-| **Fire Labels (Ground Truth)** | NASA FIRMS (MODIS / VIIRS) | 1 km / 375 m | Historical thermal anomalies (FRP & binary target) |
+|                        | 2023  | 2024  | 2025    | 2026  |
+| ---------------------- | ----- | ----- | ------- | ----- |
+| XGBoost                | 8/25  | 10/23 | 38/138  | 7/10  |
+| Past fire history only | 3/25  | 4/23  | not run | 2/10  |
+| Season and temperature | 2/25  | 2/23  | not run | 1/10  |
+| ROC-AUC (XGBoost)      | 0.730 | 0.824 | 0.661   | 0.885 |
 
----
+2026 covers 1 January to 18 December, and its latest labels are provisional.
 
-## Prototype Results (Google Colab)
+## Requirements
 
-To validate the tabular modeling pipeline, a prototype experiment was conducted using **51 engineered features** (7-day lookback statistics of 11 dynamic variables + 8 static features) with a strict **chronological split** (`2006–2020` Train, `2021` Validation, `2022` Test) and a 7-day buffer between splits to prevent data leakage. Class imbalance was handled via class weighting (`scale_pos_weight` / `class_weight`) and AUPRC-based threshold optimization.
+Windows, Docker Desktop, Python 3.13. An NVIDIA GPU is needed for training as written (`device="cuda"`).
 
-| Metric | XGBoost | Random Forest |
-| :--- | :---: | :---: |
-| **Accuracy** | 78.00% | 75.21% |
-| **Precision** | 62.79% | 59.16% |
-| **Recall** | **84.12%** | 83.81% |
-| **F1-Score** | **0.719** | 0.694 |
-| **False Alarm Rate** | **25.08%** | 29.11% |
-| **Test Samples (2022)** | 1,900 (636 Fire / 1,264 No-Fire) | 1,900 (636 Fire / 1,264 No-Fire) |
+```powershell
+py -m venv .venv-restore
+.\.venv-restore\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv-restore\Scripts\python.exe -m pip install psycopg2-binary fastapi uvicorn requests pandas numpy pyarrow xgboost scikit-learn rasterio pyproj matplotlib
+```
 
-*Disclaimer: Negative samples in this prototype were subsampled; under real-world fire frequencies, precision is expected to be lower while recall remains the primary optimization target.*
+## Database
 
----
+The scripts expect PostgreSQL 16 with PostGIS 3.4, database `aiffd_restore` on `localhost:5433`, in the container `aiffd-db-restore`.
 
-## Repository Structure
+```powershell
+docker start aiffd-db-restore
+```
 
-```text
-ai-ffd/
-├── prototype/
-│   ├── XGBoost.py          # XGBoost training, AUPRC tuning, and evaluation
-│   └── RandomForest.py     # Random Forest baseline training and evaluation
-├── docs/
-│   └── diagrams/           # ER, UML Use Case, UML Sequence, and Cloud Architecture diagrams
-├── requirements.txt        # Python dependencies for prototype scripts
-├── .gitignore
-└── README.md
+The project was built by restoring a database dump. That dump is not in the repository, so a fresh clone cannot reproduce the database with these steps alone.
+
+## Run the map
+
+```powershell
+.\.venv-restore\Scripts\python.exe -m uvicorn app.main:app
+```
+
+Open http://127.0.0.1:8000. You can browse dates from 2023 to 18 December 2026 and any saved live forecast. It needs the training tables and model files described below.
+
+## Live forecast (experimental)
+
+Get a free FIRMS map key and keep it out of the repository.
+
+```powershell
+$env:FIRMS_MAP_KEY = "your-key"
+.\.venv-restore\Scripts\python.exe .\ingest\live_predict.py
+```
+
+Without a key, recent fires are set to zero. `pipeline\run_daily.ps1` runs the forecast and writes `logs\daily.log`; schedule it with Windows Task Scheduler. It does not retrain the model.
+
+## Rebuild the model
+
+Run in this order, from the project folder, with `python` meaning `.\.venv-restore\Scripts\python.exe`.
+
+| Step | Script                        | Result                                          |
+| ---- | ----------------------------- | ----------------------------------------------- |
+| 1    | `ingest\load_all_viirs.py`    | fire detections, 2021-2025                      |
+| 2    | `ingest\build_training.py`    | `training_era5.parquet`                         |
+| 3    | `ingest\train_xgboost.py`     | `xgb_test2023/2024/2025.json`                   |
+| 4    | `ingest\compare_baselines.py` | baselines for 2023-2024                         |
+| 5    | `ingest\live_predict.py`      | creates `xgb_final.json` (2021-2025) if missing |
+| 6    | `ingest\train_2026.py`        | 2026 test and `xgb_2026.json`                   |
+| 7    | `ingest\report_data.py`       | tables and figures in `report_output\`          |
+
+Step 6 needs `data\weather_downloads\era5_sakarya_2026.csv` and the 2026 FIRMS files in `data\firms\`.
+
+The map and live forecast use the test-year models and `xgb_final.json`, not `xgb_2026.json`.
+
+## Seven-province expansion (in progress)
+
+Scripts in `pipeline\` read `config.toml`: `build_grid.py`, `build_landcover.py`, `load_fires.py`.
+
+The grid (34,845 cells), land cover and fire counts are done for Sakarya, Kocaeli, Yalova, Bursa, Bilecik, Bolu and Düzce. Weather download and training for this region are not done.
+
+## Limitations
+
+- Very few fire examples, and results vary a lot between years.
+- The ECMWF bias correction comes from one summer and is unverified in winter.
